@@ -1,15 +1,15 @@
-# ImplicitIR
+# DocMIDE
 
-Code for the **ImplicitI**nformation**R**etrieval paper. Fine-tunes a vision-language model (VLM) to answer document questions that require implicit reasoning rather than plain OCR transcription.
+Code for the **DocMIDE** (Document Multi-hop Implicit Derivation & Extraction) paper. Fine-tunes a vision-language model (VLM) to answer document questions that require implicit reasoning rather than plain OCR transcription.
 
-The benchmark itself lives in a separate repo: [ImplicitIR-Benchmark](https://github.com/VXRealLimited/ImplicitIR-Benchmark). This repo covers training; see below for the two stages.
+The benchmark itself lives in a separate repo: [DocMIDE-Benchmark](https://github.com/VXRealLimited/DocMIDE-Benchmark). This repo covers training; see below for the two stages.
 
 Two stages:
 
 1. **SFT** on curated reasoning traces (`train_sft.py`)
 2. **GRPO** on top of the SFT checkpoint, with reward functions that check grounding in the source document and arithmetic correctness (`train_grpo.py`)
 
-The merged checkpoints this produces are meant to be served and scored by **ImplicitIR-Benchmark** — see [Handing off to eval](#handing-off-to-eval)
+The merged checkpoints this produces are meant to be served and scored by **DocMIDE-Benchmark** — see [Handing off to eval](#handing-off-to-eval)
 below.
 
 ## Setup
@@ -60,7 +60,7 @@ Add an entry to `MODEL_REGISTRY` in `model_registry.py`: the HF model id, LoRA t
 
 ## Handing off to eval
 
-[ImplicitIR-Benchmark](https://github.com/VXRealLimited/ImplicitIR-Benchmark) serves and scores checkpoints produced here. The two repos are independent, so copy or symlink the relevant `outputs/<run-name>/merged/` directory to wherever `ImplicitIR-Benchmark`'s `docker-compose.yml` expects it, or edit that file's volume paths to point at this checkpoint directly.
+[DocMIDE-Benchmark](https://github.com/VXRealLimited/DocMIDE-Benchmark) serves and scores checkpoints produced here. The two repos are independent, so copy or symlink the relevant `outputs/<run-name>/merged/` directory to wherever `DocMIDE-Benchmark`'s `docker-compose.yml` expects it, or edit that file's volume paths to point at this checkpoint directly.
 
 ## License
 
