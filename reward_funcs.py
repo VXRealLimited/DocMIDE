@@ -1,13 +1,15 @@
 """Reward functions for GRPO training.
 
-Each function scores a batch of completions against the reference fields
-carried through by data_prep.py's GRPO rows (solution, reference_raw_data,
-reference_derivation) and returns one float per completion, per the TRL
+Implements four-component reward:
+Format Coherence, Grounding Quality, Stepwise Reasoning, and
+Answer Accuracy. Each function scores a batch of completions against
+the reference fields carried through by data_prep.py's GRPO rows (solution,
+reference_raw_data) and returns one float per completion, per the TRL
 RewardFunc contract.
 """
 
 import re
-from difflib import SequenceMatcher
+from collections import Counter
 
 from common.text_extract import completion_text, extract_answer, extract_thinking
 
@@ -36,13 +38,13 @@ _OPS = {
 }
 
 
-def _extract_facts(text: str) -> set[str]:
-    """Concrete, checkable facts: multi-digit numbers (dates, amounts, codes) and
-    quoted field values/names -- used to check whether a completion's <raw> or
-    derivation text actually engages with the same concrete data as the reference,
-    without requiring exact wording."""
-    facts = set(_NUMBER_RE.findall(text))
-    facts |= {m.strip() for m in _QUOTE_RE.findall(text)}
+def _extract_facts(text: str) -> Counter:
+    """Multiset F(x) of concrete, checkable facts: multi-digit numbers (dates,
+    amounts, codes) and quoted field values/names. Kept as a multiset (not a
+    set) per the paper's grounding-quality definition, which counts repeated
+    occurrences."""
+    facts = Counter(_NUMBER_RE.findall(text))
+    facts.update(m.strip() for m in _QUOTE_RE.findall(text))
     return facts
 
 
@@ -63,6 +65,17 @@ def _extract_equations(text: str) -> list[tuple[str, float]]:
         except ValueError:
             continue
     return equations
+
+
+def _operands(expr: str) -> list[float]:
+    """The numeric operands of an equation's left-hand side, in order."""
+    values = []
+    for _, num in _TERM_RE.findall(expr):
+        try:
+            values.append(_to_float(num))
+        except ValueError:
+            return []
+    return values
 
 
 def _eval_expression(expr: str):
@@ -93,148 +106,126 @@ def _equation_holds(expr: str, stated: float, tol: float = 0.01) -> bool:
     return abs(actual - stated) <= tol
 
 
-def _first_operand(expr: str):
-    """The first operand on an equation's left-hand side -- used to check that a
-    later step in a chain actually starts from the previous step's result,
-    rather than being an unrelated but individually-correct equation."""
-    match = _TERM_RE.search(expr)
-    if not match:
-        return None
-    try:
-        return _to_float(match.group(2))
-    except ValueError:
-        return None
-
-
-def _chained_correctness(equations: list[tuple[str, float]], tol: float = 0.01) -> list[bool]:
-    """Per-equation correctness, but every equation after the first must also
-    open with the previous equation's stated result (a + b = c, then c + ... --
-    not a + b = c, then d + e = f) to count as correct, so a run of unrelated
-    but individually-true equations can't pass as a running-total chain."""
-    results = []
-    prev_rhs = None
-    for expr, rhs in equations:
-        holds = _equation_holds(expr, rhs)
-        if prev_rhs is not None:
-            first = _first_operand(expr)
-            holds = holds and first is not None and abs(first - prev_rhs) <= tol
-        results.append(holds)
-        prev_rhs = rhs
-    return results
+def _try_consume(pool: list[float], values: list[float], tol: float = 0.01) -> bool:
+    """Attempts to remove one occurrence of each of `values` from `pool` (matching
+    within tolerance). All-or-nothing: if any value can't be found, `pool` is left
+    untouched and False is returned."""
+    remaining = list(pool)
+    for value in values:
+        idx = next((i for i, p in enumerate(remaining) if abs(p - value) <= tol), None)
+        if idx is None:
+            return False
+        remaining.pop(idx)
+    pool[:] = remaining
+    return True
 
 
 def answer_accuracy(prompts, completions, solution, **kwargs) -> list[float]:
-    """1.0 for exact/substring match (same rule as the eval repo's
-    score_answer()). Otherwise, partial credit from string similarity so a
-    near-miss on ANY answer type -- dates, labels, amounts, weekday names, not
-    just numbers -- still gets a gradient toward correct instead of the same
-    flat 0.0 as a wildly wrong answer."""
+    """Strict binary outcome -- 1.0 if the extracted final value exactly
+    matches (or contains) the reference solution, 0.0 otherwise. No partial
+    credit for near misses, per the paper's Answer Accuracy definition."""
     rewards = []
     for completion, sol in zip(completions, solution):
         pred = extract_answer(completion_text(completion)).strip().lower()
         exp = str(sol).strip().lower()
-        if exp == pred or exp in pred:
-            rewards.append(1.0)
-            continue
-        similarity = SequenceMatcher(None, pred, exp).ratio()
-        rewards.append(similarity if similarity > 0.5 else 0.0)
+        rewards.append(1.0 if (exp == pred or exp in pred) else 0.0)
     return rewards
 
 
-def grounding_quality(prompts, completions, reference_raw_data, reference_derivation, **kwargs) -> list[float]:
-    """Single composite score for 'did it actually use the document correctly',
-    averaging four checks:
-    - structure: non-empty <raw> block with reasoning both before and after it
-      (the intended relevance_reasoning -> raw_data -> derivation_reasoning shape)
-    - recall: did it retrieve the facts the reference raw_data actually needed
-    - precision: did it avoid stating facts absent from the reference (i.e. not
-      fabricating/hallucinating)
-    - usage: did the retrieved facts actually get used in the derivation, rather
-      than sitting unused in the <raw> block just to farm the other checks
-    0.0 if there's no <raw> block at all -- everything else is moot without it."""
+def grounding_quality(prompts, completions, reference_raw_data, **kwargs) -> list[float]:
+    """Average of recall, precision, and usage, computed over multisets of
+    primitive tokens F(.):
+
+        recall    = |F(ref) ∩ F(raw)|   / |F(ref)|
+        precision = |F(ref) ∩ F(raw)|   / |F(raw)|
+        usage     = |F(exec) ∩ F(raw)|  / |F(ref)|
+
+    where `raw` is the candidate's <raw> evidence block and `exec` is its
+    post-<raw> derivation text. A missing or empty evidence block scores 0.0."""
     rewards = []
-    for completion, ref_raw, ref_deriv in zip(completions, reference_raw_data, reference_derivation):
+    for completion, ref_raw in zip(completions, reference_raw_data):
         thinking = extract_thinking(completion_text(completion))
         match = _RAW_TAG_RE.search(thinking)
-        if not match or len(match.group(1).strip()) < 3:
+        if not match:
             rewards.append(0.0)
             continue
-        raw_block = match.group(1)
-        derivation = thinking[match.end():]
 
-        before, after = thinking[: match.start()].strip(), derivation.strip()
-        structure = 1.0 if (before and after) else 0.5
+        raw_facts = _extract_facts(match.group(1))
+        if not sum(raw_facts.values()):
+            rewards.append(0.0)
+            continue
 
         ref_facts = _extract_facts(ref_raw or "")
-        recall = (sum(1 for f in ref_facts if f in raw_block) / len(ref_facts)) if ref_facts else 0.5
+        overlap = sum((ref_facts & raw_facts).values())
+        recall = (overlap / sum(ref_facts.values())) if ref_facts else 0.5
+        precision = overlap / sum(raw_facts.values())
 
-        raw_facts = _extract_facts(raw_block)
-        precision = (sum(1 for f in raw_facts if f in ref_facts) / len(raw_facts)) if (raw_facts and ref_facts) else 0.5
+        exec_facts = _extract_facts(thinking[match.end():])
+        usage_overlap = sum((exec_facts & raw_facts).values())
+        usage = (usage_overlap / sum(ref_facts.values())) if ref_facts else 0.5
 
-        deriv_facts = _extract_facts(ref_deriv or "")
-        usage = (sum(1 for f in deriv_facts if f in derivation) / len(deriv_facts)) if deriv_facts else 0.5
-
-        rewards.append((structure + recall + precision + usage) / 4)
+        rewards.append((recall + precision + usage) / 3)
     return rewards
 
 
 def format_coherence(prompts, completions, **kwargs) -> list[float]:
-    """Single composite score for 'is this a well-formed response', averaging:
-    - length: substantive but not rambling <think> content (capped growth to 1.0)
-    - consistency: the submitted answer is actually grounded in that reasoning
-      (appears in the thinking text), rather than a non-sequitur -- the model
-      reasoned toward one value but output a different one."""
+    """Fraction of the four required structural components present and
+    parseable in the completion -- planning trace, raw evidence block,
+    stepwise execution trace, final answer."""
     rewards = []
     for completion in completions:
         text = completion_text(completion)
         thinking = extract_thinking(text)
-        length_score = 0.0 if len(thinking) < 20 else min(1.0, len(thinking) / 600)
+        match = _RAW_TAG_RE.search(thinking)
 
-        answer = extract_answer(text).strip().lower()
-        consistent = 1.0 if (answer and answer in thinking.lower()) else 0.0
+        has_plan = bool(match) and bool(thinking[: match.start()].strip())
+        has_evidence = bool(match) and len(match.group(1).strip()) >= 3
+        has_exec = bool(match) and bool(_extract_equations(thinking[match.end():]))
+        has_answer = bool(extract_answer(text).strip())
 
-        rewards.append((length_score + consistent) / 2)
+        components = (has_plan, has_evidence, has_exec, has_answer)
+        rewards.append(sum(components) / len(components))
     return rewards
 
 
 def stepwise_reasoning(prompts, completions, reference_raw_data, **kwargs) -> list[float]:
-    """Rewards showing an explicit running-total chain (a + b = c, c + d = e, ...)
-    for multi-item sums, with each shown step arithmetically correct -- verified
-    against the completion's own numbers, not the reference (so it still fires
-    even if a value was misread, as long as the shown arithmetic is internally
-    consistent; grounding_quality is what checks the numbers themselves).
-
-    Rewards two things, averaged:
-    - coverage: showing roughly as many chained steps as there are terms to sum
-      (estimated from how many decimal amounts appear in reference_raw_data)
-    - accuracy: each shown step's arithmetic actually being correct, AND (for
-      every step after the first) actually opening with the previous step's
-      result - so a run of unrelated but individually-true equations doesn't
-      score the same as a real running total.
-    """
+    """ℓ_seq / k, using dynamic
+    accumulator-pattern relaxation for associative arithmetic chains rather
+    than strict LCS matching against a fixed target trace: the first shown
+    step must combine two unconsumed reference raw values, and each following
+    step must extend the previous step's verified result with another
+    unconsumed raw value. k is the number of steps needed to reduce all
+    reference raw values to one (estimated from decimal amounts in
+    reference_raw_data)."""
     rewards = []
     for completion, ref_raw in zip(completions, reference_raw_data):
         thinking = extract_thinking(completion_text(completion))
         equations = _extract_equations(thinking)
 
-        n_terms = len(_MONEY_RE.findall(ref_raw or ""))
-        expected_steps = max(0, n_terms - 1)
-
-        if expected_steps <= 1:
-            # 0-2 terms: nothing meaningful to chain -- neutral on this axis
-            rewards.append(0.5)
+        available = [_to_float(m) for m in _MONEY_RE.findall(ref_raw or "")]
+        k = max(0, len(available) - 1)
+        if k == 0:
+            rewards.append(1.0)
             continue
 
-        if not equations:
-            # jumped straight from values to a final total with no shown steps --
-            # exactly the pattern that reliably produces wrong sums
-            rewards.append(0.0)
-            continue
+        verified = None
+        matched = 0
+        for expr, stated in equations:
+            if not _equation_holds(expr, stated):
+                continue
+            operands = _operands(expr)
+            if len(operands) < 2:
+                continue
 
-        correct = sum(_chained_correctness(equations))
-        accuracy = correct / len(equations)
-        coverage = min(1.0, len(equations) / expected_steps)
-        rewards.append((accuracy + coverage) / 2)
+            if verified is None:
+                if _try_consume(available, operands):
+                    matched += 1
+                    verified = stated
+            elif abs(operands[0] - verified) <= 0.01 and _try_consume(available, operands[1:]):
+                matched += 1
+                verified = stated
+
+        rewards.append(min(1.0, matched / k))
     return rewards
 
 
